@@ -1549,6 +1549,23 @@ def _find_claude_parent_pid() -> int:
     return fallback
 
 
+def _is_opencode_runtime() -> bool:
+    return str(os.environ.get("COGNEE_HOST_RUNTIME", "")).strip().lower() == "opencode"
+
+
+def _host_pid_for_launch() -> int:
+    # OpenCode owns this lifecycle in the TypeScript adapter. The Python hook
+    # parent is a short-lived bridge process, not the OpenCode session.
+    if _is_opencode_runtime():
+        return 0
+    return _find_claude_parent_pid()
+
+
+def _should_spawn_exit_watcher() -> bool:
+    # OpenCode finalizes through its native session lifecycle after the Stop save.
+    return not _is_opencode_runtime()
+
+
 def _auto_capture_disabled() -> bool:
     return str(os.environ.get("COGNEE_AUTO_CAPTURE", "1")).strip().lower() in (
         "0",
@@ -2685,7 +2702,7 @@ async def _start_session(payload: dict | None, setup: dict) -> dict:
         session_key,
         cwd,
         dataset=str(config.get("dataset", "") or "").strip(),
-        host_pid=_find_claude_parent_pid(),
+        host_pid=_host_pid_for_launch(),
     )
     # The server this launch registers on. Hooks re-read ~/.cognee/.env, so a
     # later edit is detected against this and reported (base_url_change_notice).
@@ -2907,14 +2924,20 @@ async def _start_session(payload: dict | None, setup: dict) -> dict:
     elif capture_disabled:
         hook_log("idle_watcher_skipped_capture_disabled", {"session_id": session_id, "dataset": dataset})
 
-    _spawn_exit_watcher(
-        session_id,
-        dataset,
-        session_key=session_key,
-        agent_session_name=agent_session_name,
-        api_key=agent_api_key,
-        service_url=str(config.get("base_url", "") or ""),
-    )
+    if _should_spawn_exit_watcher():
+        _spawn_exit_watcher(
+            session_id,
+            dataset,
+            session_key=session_key,
+            agent_session_name=agent_session_name,
+            api_key=agent_api_key,
+            service_url=str(config.get("base_url", "") or ""),
+        )
+    else:
+        hook_log(
+            "exit_watcher_skipped_native_lifecycle",
+            {"host_runtime": "opencode", "session_id": session_id, "dataset": dataset},
+        )
 
     mode = _mode_word(config)
     print(

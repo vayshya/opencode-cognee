@@ -163,9 +163,13 @@ test("autoCapture=true retains prompt, tool, stop and session-end capture", asyn
         "plugin",
       )
       const bridge = {
-        hook: async (script) => {
+        hook: async (script, payload, sessionID, timeoutMs, args = []) => {
           calls.push(script)
-          return { code: 0, stdout: "", stderr: "", timedOut: false }
+          const stdout =
+            script === "store-to-session.py" && args.includes("--stop")
+              ? JSON.stringify({ cognee: { stopStored: true } })
+              : ""
+          return { code: 0, stdout, stderr: "", timedOut: false }
         },
         log: () => {},
       }
@@ -198,6 +202,134 @@ test("autoCapture=true retains prompt, tool, stop and session-end capture", asyn
       assert.ok(calls.includes("send-unit.py"))
       assert.ok(calls.includes("credits-refresh.py"))
       assert.ok(calls.includes("sync-session-to-graph.py"))
+    })
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("session-end sync waits for the in-flight OpenCode Stop-save acknowledgement", async () => {
+  const home = makeHome()
+  const calls = []
+  let releaseStop!: () => void
+  let signalStopStarted!: () => void
+  let stopFinished = false
+  const stopStarted = new Promise<void>((resolve) => {
+    signalStopStarted = resolve
+  })
+  try {
+    await withEnvironment(home, {}, async () => {
+      const config = resolveConfig(
+        { autoRecall: false, autoCapture: true, fileContext: false },
+        "plugin",
+      )
+      const bridge = {
+        hook: async (script, payload, sessionID, timeoutMs, args = []) => {
+          calls.push({ script, args })
+          if (script === "store-to-session.py" && args.includes("--stop")) {
+            signalStopStarted()
+            await new Promise<void>((resolve) => {
+              releaseStop = resolve
+            })
+            stopFinished = true
+            return {
+              code: 0,
+              stdout: JSON.stringify({ cognee: { stopStored: true } }),
+              stderr: "",
+              timedOut: false,
+            }
+          }
+          if (script === "sync-session-to-graph.py") {
+            assert.equal(stopFinished, true, "SessionEnd sync must follow persisted Stop QA")
+          }
+          return { code: 0, stdout: "", stderr: "", timedOut: false }
+        },
+        log: () => {},
+      }
+      const ctx = {
+        location: { directory: "C:\\repo" },
+        session: {
+          context: async () => [
+            { type: "assistant", content: [{ type: "text", text: "final answer" }] },
+          ],
+        },
+      }
+      const manager = new SessionManager(ctx, bridge, config)
+      manager.onPrompt({
+        sessionID: "ordered-finalization",
+        messageID: "message-final",
+        prompt: { text: "save this turn" },
+      })
+
+      const idle = manager.onIdle("ordered-finalization")
+      await stopStarted
+      const deletion = manager.onDeleted("ordered-finalization")
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(
+        calls.some((call) => call.script === "sync-session-to-graph.py"),
+        false,
+        "final sync must remain blocked while Stop storage is pending",
+      )
+
+      releaseStop()
+      await Promise.all([idle, deletion])
+      const stopIndex = calls.findIndex(
+        (call) => call.script === "store-to-session.py" && call.args.includes("--stop"),
+      )
+      const syncIndex = calls.findIndex((call) => call.script === "sync-session-to-graph.py")
+      assert.ok(stopIndex >= 0)
+      assert.ok(syncIndex > stopIndex)
+    })
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("session-end sync is skipped when the final Stop-save is not acknowledged", async () => {
+  const home = makeHome()
+  const calls = []
+  try {
+    await withEnvironment(home, {}, async () => {
+      const config = resolveConfig(
+        { autoRecall: false, autoCapture: true, fileContext: false },
+        "plugin",
+      )
+      const bridge = {
+        hook: async (script, payload, sessionID, timeoutMs, args = []) => {
+          calls.push({ script, args })
+          if (script === "store-to-session.py" && args.includes("--stop")) {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ cognee: { stopStored: false } }),
+              stderr: "",
+              timedOut: false,
+            }
+          }
+          return { code: 0, stdout: "", stderr: "", timedOut: false }
+        },
+        log: () => {},
+      }
+      const ctx = {
+        location: { directory: "C:\\repo" },
+        session: {
+          context: async () => [
+            { type: "assistant", content: [{ type: "text", text: "final answer" }] },
+          ],
+        },
+      }
+      const manager = new SessionManager(ctx, bridge, config)
+      manager.onPrompt({
+        sessionID: "unconfirmed-finalization",
+        messageID: "message-final",
+        prompt: { text: "save this turn" },
+      })
+      await manager.onIdle("unconfirmed-finalization")
+      await manager.onDeleted("unconfirmed-finalization")
+      assert.equal(
+        calls.some((call) => call.script === "sync-session-to-graph.py"),
+        false,
+        "final improve must not read a snapshot whose final QA write was not confirmed",
+      )
     })
   } finally {
     rmSync(home, { recursive: true, force: true })

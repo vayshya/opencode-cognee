@@ -28,6 +28,7 @@ OpenCode watches that directory and loads the plugin without a restart.
 - `src/bridge.ts`: runs `hooks/hook_runner.py <script>` with the payload shape
   the hooks expect, and parses their `hookSpecificOutput`.
 - `src/sessions.ts`: keeps per-OpenCode-session state and maps the lifecycle.
+  It awaits the in-flight idle/Stop hook before SessionEnd sync and requires an explicit save acknowledgement.
 - `src/tools.ts`: registers `cognee_search`, `cognee_remember`,
   `cognee_switch_dataset` and `cognee_status`.
 - `hooks/`: the hook scripts from Cognee's Claude Code plugin in
@@ -98,6 +99,8 @@ For a self-hosted Cognee API, set `localApiUrl` (or `COGNEE_LOCAL_API_URL`). The
 ## Development
 
 Install the locked development dependencies with npm ci, then run npm test. The test command type-checks the TypeScript plugin, runs the Node lifecycle/configuration tests, and runs the Python hook tests.
+
+The Stop-save ordering barrier and OpenCode-native finalization are specified in [documentation/opencode-session-lifecycle.adoc](documentation/opencode-session-lifecycle.adoc).
 
 ## State and logs
 

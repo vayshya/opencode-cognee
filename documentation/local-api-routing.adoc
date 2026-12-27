@@ -25,6 +25,25 @@ When no explicit `baseUrl` or `COGNEE_BASE_URL` is configured, the resolved loca
 
 The TypeScript bridge exports the local endpoint and explicitly sets both the shared and plugin-specific backend switches to local whenever a local endpoint is configured. This takes precedence over a cloud selection in the shared environment file. The Python hook configuration honors the forced local selection before considering a configured base URL, preventing a local endpoint from being interpreted as a cloud deployment.
 
+
+=== Single-user local API without an API key
+
+Cognee can run as a single-user local service with backend access control
+disabled. In that mode, memory data-plane requests are intentionally
+unauthenticated and are attributed by Cognee to its default user. The
+plugin therefore treats a missing API key as acceptable only when its
+effective backend is explicitly local and the configured API URL is a
+loopback address. This is a readiness decision, not an authentication
+bypass: the requested Cognee endpoint still decides whether the operation
+is allowed and any 401/403 response remains an error.
+
+Identity discovery is skipped by default whenever no API key is resolved,
+including prompt capture, compaction, session sync and dataset management.
+The /users/me and agent-connection lookups are authenticated control-plane
+routes and are not required for the local single-user data path. When a key
+is available, identity lookup continues as before; callers can explicitly
+disable it for hot paths such as ordinary recall.
+
 === Capture control
 
 The bridge passes `COGNEE_AUTO_CAPTURE=1|0` to every hook process. When disabled:

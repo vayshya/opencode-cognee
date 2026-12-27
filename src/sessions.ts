@@ -1,4 +1,4 @@
-import { extractAdditionalContext, extractSystemMessage, type Bridge } from "./bridge"
+import { extractAdditionalContext, extractStopStored, extractSystemMessage, type Bridge } from "./bridge"
 import type { CogneeConfig } from "./config"
 
 interface SessionState {
@@ -8,7 +8,11 @@ interface SessionState {
   recallQueue: Promise<void>[]
   pendingContext: string[]
   captureChain: Promise<unknown>
+  idlePromise?: Promise<void>
+  deletePromise?: Promise<void>
+  needsStopSave: boolean
   active: boolean
+  ending: boolean
   ended: boolean
 }
 
@@ -72,7 +76,9 @@ export class SessionManager {
         recallQueue: [],
         pendingContext: [],
         captureChain: Promise.resolve(),
+        needsStopSave: false,
         active: false,
+        ending: false,
         ended: false,
       }
       this.states.set(id, state)
@@ -114,9 +120,11 @@ export class SessionManager {
     const id = String(event?.sessionID ?? "")
     if (!id) return
     const state = this.state(id)
+    if (state.ending || state.ended) return
     state.active = true
     const text = typeof event?.prompt?.text === "string" ? event.prompt.text : ""
     if (!text.trim()) return
+    if (this.config.autoCapture) state.needsStopSave = true
     if (!state.started) void this.start(state, "startup")
 
     if (this.config.autoRecall) {
@@ -185,6 +193,7 @@ export class SessionManager {
     const id = String(event?.sessionID ?? "")
     if (!id) return
     const state = this.state(id)
+    if (state.ending || state.ended) return
     const input = event?.input ?? {}
     const response =
       event?.status === "completed" ? contentText(event?.result?.content) : String(event?.error?.message ?? "")
@@ -220,6 +229,7 @@ export class SessionManager {
     const id = String(event?.sessionID ?? "")
     if (!id) return
     const state = this.state(id)
+    if (state.ending || state.ended) return
     const payload = this.payload(state, {
       hook_event_name: "PreToolUse",
       tool_name: "Read",
@@ -242,6 +252,7 @@ export class SessionManager {
     const id = String(event?.sessionID ?? "")
     if (!id) return
     const state = this.state(id)
+    if (state.ending || state.ended) return
     const payload = this.payload(state, {
       hook_event_name: "PreCompact",
       trigger: String(event?.reason ?? ""),
@@ -262,15 +273,30 @@ export class SessionManager {
 
   async onCompactionEnded(sessionID: string): Promise<void> {
     const state = this.states.get(sessionID)
-    if (!state) return
+    if (!state || state.ending || state.ended) return
     await state.captureChain
     await this.start(state, "compact")
   }
 
   async onIdle(sessionID: string): Promise<void> {
     const state = this.states.get(sessionID)
-    if (!state || state.ended || !state.active) return
+    if (!state || state.ended) return
+    if (!state.active) {
+      await state.idlePromise
+      return
+    }
+
     state.active = false
+    const idle = this.finishIdle(state, sessionID)
+    state.idlePromise = idle
+    try {
+      await idle
+    } finally {
+      if (state.idlePromise === idle) state.idlePromise = undefined
+    }
+  }
+
+  private async finishIdle(state: SessionState, sessionID: string): Promise<void> {
     // Auto-capture off must suppress Stop-hook writes as well as prompt/tool capture.
     if (!this.config.autoCapture) return
     await state.captureChain
@@ -280,31 +306,90 @@ export class SessionManager {
       assistant_message: assistant,
       last_assistant_message: assistant,
     })
-    for (const [script, args] of [
-      ["store-to-session.py", ["--stop"]],
-      ["send-unit.py", []],
-      ["credits-refresh.py", []],
-    ] as const) {
-      const result = await this.bridge.hook(script, payload, sessionID, this.config.captureTimeoutMs, [...args])
-      if (result.stderr.trim()) this.bridge.log(`${script} stderr: ${result.stderr.slice(0, 1000)}`)
+
+    const stopResult = await this.bridge.hook(
+      "store-to-session.py",
+      payload,
+      sessionID,
+      this.config.captureTimeoutMs,
+      ["--stop"],
+    )
+    const acknowledgement = extractStopStored(stopResult.stdout)
+    const stopStored =
+      !stopResult.timedOut && stopResult.code === 0 && acknowledgement === true
+    if (state.needsStopSave) {
+      state.needsStopSave = !stopStored
+      if (!stopStored) {
+        this.bridge.log(
+          "Stop save not confirmed (" + sessionID + "): code=" + String(stopResult.code) +
+            " timedOut=" + String(stopResult.timedOut) +
+            " acknowledgement=" + String(acknowledgement),
+        )
+      }
+    }
+    if (stopResult.stderr.trim()) {
+      this.bridge.log("store-to-session.py stderr: " + stopResult.stderr.slice(0, 1000))
+    }
+
+    for (const script of ["send-unit.py", "credits-refresh.py"]) {
+      const result = await this.bridge.hook(
+        script,
+        payload,
+        sessionID,
+        this.config.captureTimeoutMs,
+      )
+      if (result.stderr.trim()) {
+        this.bridge.log(script + " stderr: " + result.stderr.slice(0, 1000))
+      }
     }
   }
 
   async onDeleted(sessionID: string): Promise<void> {
     const state = this.states.get(sessionID)
     if (!state || state.ended) return
-    state.ended = true
-    await state.captureChain
-    if (this.config.autoCapture) {
-      const result = await this.bridge.hook(
-        "sync-session-to-graph.py",
-        this.payload(state, { hook_event_name: "SessionEnd" }),
-        sessionID,
-        this.config.syncTimeoutMs,
-        ["--session-end"],
-      )
-      if (result.stderr.trim()) this.bridge.log("sync stderr: " + result.stderr.slice(0, 1000))
+    if (state.deletePromise) {
+      await state.deletePromise
+      return
     }
+
+    state.ending = true
+    const deletion = this.finishDelete(state, sessionID)
+    state.deletePromise = deletion
+    await deletion
+  }
+
+  private async finishDelete(state: SessionState, sessionID: string): Promise<void> {
+    // Deletion / plugin unload can race session.idle: await the Stop save first.
+    if (state.active) await this.onIdle(sessionID)
+    else await state.idlePromise
+    await state.captureChain
+
+    if (this.config.autoCapture) {
+      if (state.needsStopSave) {
+        this.bridge.log(
+          "SessionEnd sync skipped (" + sessionID + "): final Stop save was not confirmed",
+        )
+      } else {
+        const result = await this.bridge.hook(
+          "sync-session-to-graph.py",
+          this.payload(state, { hook_event_name: "SessionEnd" }),
+          sessionID,
+          this.config.syncTimeoutMs,
+          ["--session-end"],
+        )
+        if (result.stderr.trim()) {
+          this.bridge.log("sync stderr: " + result.stderr.slice(0, 1000))
+        }
+        if (result.timedOut || result.code !== 0) {
+          this.bridge.log(
+            "SessionEnd hook failed (" + sessionID + "): code=" +
+              String(result.code) + " timedOut=" + String(result.timedOut),
+          )
+        }
+      }
+    }
+
+    state.ended = true
     this.states.delete(sessionID)
   }
 
