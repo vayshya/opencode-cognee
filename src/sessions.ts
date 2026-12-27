@@ -238,6 +238,7 @@ export class SessionManager {
   }
 
   onCompaction(event: any): void {
+    if (!this.config.autoCapture) return
     const id = String(event?.sessionID ?? "")
     if (!id) return
     const state = this.state(id)
@@ -270,6 +271,8 @@ export class SessionManager {
     const state = this.states.get(sessionID)
     if (!state || state.ended || !state.active) return
     state.active = false
+    // Auto-capture off must suppress Stop-hook writes as well as prompt/tool capture.
+    if (!this.config.autoCapture) return
     await state.captureChain
     const assistant = await this.lastAssistantText(sessionID)
     const payload = this.payload(state, {
@@ -292,14 +295,16 @@ export class SessionManager {
     if (!state || state.ended) return
     state.ended = true
     await state.captureChain
-    const result = await this.bridge.hook(
-      "sync-session-to-graph.py",
-      this.payload(state, { hook_event_name: "SessionEnd" }),
-      sessionID,
-      this.config.syncTimeoutMs,
-      ["--session-end"],
-    )
-    if (result.stderr.trim()) this.bridge.log(`sync stderr: ${result.stderr.slice(0, 1000)}`)
+    if (this.config.autoCapture) {
+      const result = await this.bridge.hook(
+        "sync-session-to-graph.py",
+        this.payload(state, { hook_event_name: "SessionEnd" }),
+        sessionID,
+        this.config.syncTimeoutMs,
+        ["--session-end"],
+      )
+      if (result.stderr.trim()) this.bridge.log("sync stderr: " + result.stderr.slice(0, 1000))
+    }
     this.states.delete(sessionID)
   }
 
