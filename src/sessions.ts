@@ -11,6 +11,7 @@ interface SessionState {
   idlePromise?: Promise<void>
   deletePromise?: Promise<void>
   needsStopSave: boolean
+  hasUnconfirmedStopSave: boolean
   active: boolean
   ending: boolean
   ended: boolean
@@ -77,6 +78,7 @@ export class SessionManager {
         pendingContext: [],
         captureChain: Promise.resolve(),
         needsStopSave: false,
+        hasUnconfirmedStopSave: false,
         active: false,
         ending: false,
         ended: false,
@@ -320,6 +322,8 @@ export class SessionManager {
     if (state.needsStopSave) {
       state.needsStopSave = !stopStored
       if (!stopStored) {
+        // A later successful turn cannot prove that this earlier QA write was persisted.
+        state.hasUnconfirmedStopSave = true
         this.bridge.log(
           "Stop save not confirmed (" + sessionID + "): code=" + String(stopResult.code) +
             " timedOut=" + String(stopResult.timedOut) +
@@ -365,9 +369,12 @@ export class SessionManager {
     await state.captureChain
 
     if (this.config.autoCapture) {
-      if (state.needsStopSave) {
+      if (state.needsStopSave || state.hasUnconfirmedStopSave) {
         this.bridge.log(
-          "SessionEnd sync skipped (" + sessionID + "): final Stop save was not confirmed",
+          "SessionEnd sync skipped (" + sessionID + "): " +
+            (state.hasUnconfirmedStopSave
+              ? "one or more unconfirmed Stop saves remain"
+              : "final Stop save was not confirmed"),
         )
       } else {
         const result = await this.bridge.hook(
