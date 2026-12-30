@@ -134,6 +134,7 @@ export class Bridge {
           cwd: process.cwd(),
           env: this.envFor(sessionID),
           stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
         })
       } catch (error) {
         resolve({ code: null, stdout, stderr: String(error), timedOut: false })
